@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get install -y -q shellcheck >/dev/null
+          shellcheck -S error install.sh uninstall.sh lib/apply-patches.sh etc/scripts/*.sh
+
+      - name: Python
+        run: python3 -m py_compile lib/sync.py lib/vault.py && python3 -c "import ast,sys; ast.parse(open('bin/pve-appstore-run').read())"
+
+      - name: JavaScript
+        run: node --check share/pve-appstore.js
+
+      - name: Archive
+        run: |
+          mkdir -p dist
+          tar czf dist/pve-appstore.tar.gz --transform 's,^\./,pve-appstore/,' \
+            --exclude=./.git --exclude=./.github --exclude=./dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pve-appstore
+          path: dist/pve-appstore.tar.gz
+
+      - name: Release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/pve-appstore.tar.gz
+          generate_release_notes: true

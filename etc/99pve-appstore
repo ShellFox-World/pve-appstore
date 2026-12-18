@@ -1,0 +1,2 @@
+// pve-appstore : réapplique les patchs après chaque mise à jour de pve-manager
+DPkg::Post-Invoke { "if [ -x /usr/local/lib/pve-appstore/apply-patches.sh ]; then /usr/local/lib/pve-appstore/apply-patches.sh --from-apt || true; fi"; };

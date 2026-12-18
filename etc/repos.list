@@ -1,0 +1,5 @@
+# pve-appstore : dépôts Git de scripts bash à ajouter au catalogue (« Mes scripts »).
+# Une ligne par dépôt : URL [branche]
+# Seuls les fichiers .sh qui ont un en-tête « # appstore.name: … » sont publiés.
+#
+# https://github.com/moncompte/mes-scripts-proxmox.git main
