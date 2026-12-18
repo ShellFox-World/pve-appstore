@@ -14,8 +14,8 @@ Testé sur Proxmox VE 9.3.
 En root sur le nœud :
 
 ```bash
-curl -fsSL https://github.com/ShellFox-World/pve-appstore/releases/latest/download/pve-appstore.tar.gz | tar xz
-bash pve-appstore/install.sh
+curl -fsSL https://github.com/ShellFox-World/pve-appstore/archive/refs/heads/main.tar.gz | tar xz
+bash pve-appstore-main/install.sh
 ```
 
 Puis Ctrl+F5 dans l'interface web → *Nœud* → **App Store**.
