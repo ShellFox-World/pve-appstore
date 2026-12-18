@@ -12,11 +12,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 PB = "https://db.community-scripts.org/api/collections"
 REPO_RAW = "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main"
 TREE_API = "https://api.github.com/repos/community-scripts/ProxmoxVE/git/trees/main?recursive=1"
 CS_SITE = "https://community-scripts.org/scripts?id="
+ICONS = "https://cdn.jsdelivr.net/gh/selfhst/icons@main/webp/"
 
 ETC = "/etc/pve-appstore"
 VAR = "/var/lib/pve-appstore"
@@ -143,6 +145,97 @@ def community():
                           "sort": c.get("sort_order") or 999} for c in cats.values()),
                         key=lambda c: c["sort"])
     log(f"  {len(apps)} apps ({skipped} sans script résolu ignorées)")
+    return apps, categories
+
+
+VAR_RE = re.compile(r'^var_([a-z_]+)="\$\{var_[a-z_]+:-([^}]*)\}"', re.M)
+APP_RE = re.compile(r'^APP="([^"]+)"', re.M)
+SRC_RE = re.compile(r'^#\s*Source:\s*(\S+)', re.M)
+
+
+def get_text(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": "pve-appstore/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(16384).decode("utf-8", "replace")
+
+
+def github():
+    """Catalogue de secours construit depuis le dépôt GitHub de community-scripts
+    (en-têtes des scripts ct/, vm/ et tools/pve/), quand leur base est vide ou injoignable."""
+    log("» secours : dépôt GitHub community-scripts/ProxmoxVE…")
+    paths = repo_paths()
+    if not paths:
+        raise RuntimeError("arborescence GitHub indisponible")
+    entries = {}
+    for path in sorted(paths):
+        m = re.fullmatch(r"(ct|vm|tools/pve)/([a-z0-9][a-z0-9._-]*)\.sh", path)
+        if not m:
+            continue
+        folder, name = m.groups()
+        typ = {"ct": "lxc", "vm": "vm", "tools/pve": "pve"}[folder]
+        variant = "default"
+        if typ == "lxc" and name.startswith("alpine-"):
+            name, variant = name[len("alpine-"):], "alpine"
+        e = entries.setdefault((typ, name), {"slug": name, "type": typ, "variants": {}})
+        e["variants"][variant] = {"script": path, "resources": {}}
+
+    def enrich(e):
+        main = e["variants"].get("default") or next(iter(e["variants"].values()))
+        try:
+            txt = get_text(f"{REPO_RAW}/{main['script']}")
+        except Exception:
+            return e
+        v = dict(VAR_RE.findall(txt))
+        a = APP_RE.search(txt)
+        src = SRC_RE.search(txt)
+        if a:
+            e["name"] = a.group(1)
+        if src and src.group(1).startswith("http"):
+            e["website"] = src.group(1)
+        e["tags"] = [t for t in (v.get("tags") or "").split(";") if t and t != "community-script"]
+        res = {k: int(v[k2]) for k, k2 in (("cpu", "cpu"), ("ram", "ram"), ("hdd", "disk")) if (v.get(k2) or "").isdigit()}
+        if v.get("os"):
+            res["os"] = v["os"]
+        if v.get("version"):
+            res["version"] = v["version"]
+        main["resources"] = res
+        e["privileged"] = v.get("unprivileged") == "0"
+        return e
+
+    lxc = [e for e in entries.values() if e["type"] == "lxc"]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(enrich, lxc))
+    labels = {"lxc": "Conteneur LXC", "vm": "Machine virtuelle", "pve": "Outil pour l'hôte Proxmox"}
+    # catégories = tags utilisés par au moins 6 apps (sinon « Divers »), pour une barre latérale lisible
+    count = {}
+    for e in lxc:
+        for t in (e.get("tags") or [])[:3]:
+            count[t] = count.get(t, 0) + 1
+    keep = {t for t, n in count.items() if n >= 6}
+    nice = lambda t: t.replace("-", " ").capitalize()
+    apps, cats = [], set()
+    for e in entries.values():
+        name = e.get("name") or e["slug"].replace("-", " ").title()
+        if e["type"] == "vm":
+            cat = ["Machines virtuelles"]
+        elif e["type"] == "pve":
+            cat = ["Outils Proxmox"]
+        else:
+            cat = [nice(t) for t in (e.get("tags") or []) if t in keep][:2] or ["Divers"]
+        cats.update(cat)
+        site = e.get("website", "")
+        apps.append({
+            "key": "cs:" + e["slug"], "source": "community", "slug": e["slug"], "name": name,
+            "description": labels[e["type"]] + (f" : {name}." if e["type"] != "pve" else "."),
+            "type": e["type"], "categories": cat,
+            "logo": ICONS + e["slug"] + ".webp", "website": site, "documentation": "",
+            "page": CS_SITE + e["slug"], "port": None, "privileged": e.get("privileged", False),
+            "default_user": "", "default_passwd": "", "notes": [], "version": "", "updated": "",
+            "variants": e["variants"], "quick": e["type"] == "lxc",
+        })
+    apps.sort(key=lambda a: a["name"].lower())
+    categories = [{"name": c, "icon": "", "sort": i} for i, c in enumerate(sorted(cats - {"Divers"}) + ["Divers"])]
+    log(f"  {len(apps)} apps depuis GitHub")
     return apps, categories
 
 
@@ -281,16 +374,21 @@ def main():
             old = json.load(open(os.path.join(VAR, "catalog.json"), encoding="utf-8"))
         except Exception:
             old = None
+    cs_apps, categories = [], []
     try:
         cs_apps, categories = community()
     except Exception as e:
         log(f"  ! community-scripts.org injoignable : {e}")
-        if old:
+    if not cs_apps:
+        try:
+            cs_apps, categories = github()
+        except Exception as e:
+            log(f"  ! secours GitHub impossible : {e}")
+    if not cs_apps and old:
+        prev = [a for a in old["apps"] if a["source"] == "community"]
+        if prev:
             log("  → on garde le catalogue community précédent")
-            cs_apps = [a for a in old["apps"] if a["source"] == "community"]
-            categories = old.get("categories", [])
-        else:
-            cs_apps, categories = [], []
+            cs_apps, categories = prev, old.get("categories", [])
     loc = local()
     catalog = {"generated": int(time.time()), "categories": categories, "apps": cs_apps + loc}
     write_json(os.path.join(VAR, "catalog.json"), catalog)
